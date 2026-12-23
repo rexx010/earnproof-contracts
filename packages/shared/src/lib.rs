@@ -36,9 +36,9 @@ pub use build_features::{
     BUILD_FLAG_DEBUG_ASSERTIONS, BUILD_FLAG_UPGRADE_STUBBED, KNOWN_BUILD_FLAGS_V1,
 };
 pub use capabilities::{
-    capabilities_are_additive, capabilities_are_valid, capability_bit,
-    capability_report, capability_transition_is_allowed, classify_capability_transition,
-    has_capability, CapabilityTransition, ContractCapabilities, CAPABILITY_BITMAP_VERSION,
+    capabilities_are_additive, capabilities_are_valid, capability_bit, capability_report,
+    capability_transition_is_allowed, classify_capability_transition, has_capability,
+    CapabilityTransition, ContractCapabilities, CAPABILITY_BITMAP_VERSION,
     ISSUER_REGISTRY_CAPABILITIES, PROOF_REGISTRY_CAPABILITIES, PROTOCOL_CONFIG_CAPABILITIES,
 };
 pub use decommission::{
@@ -49,12 +49,6 @@ pub use decommission::{
 pub use deployment_identity::{
     dependency_identity_matches, deployment_identity, deployment_identity_commitment,
     is_valid_deployment_domain, DeploymentIdentity, DEPLOYMENT_IDENTITY_VERSION,
-};
-pub use storage_layout::{
-    is_reviewed_layout_migration, next_layout_step, storage_layout_status,
-    StorageLayoutCompatibility, StorageLayoutStatus, ISSUER_REGISTRY_STORAGE_LAYOUT,
-    LEGACY_STORAGE_LAYOUT, PROOF_REGISTRY_STORAGE_LAYOUT, PROTOCOL_CONFIG_STORAGE_LAYOUT,
-    STORAGE_LAYOUT_STATUS_VERSION,
 };
 pub use migration_state_roots::{
     advance_migration_roots, begin_migration_roots, complete_migration_roots,
@@ -73,6 +67,12 @@ pub use privileged_rate_limits::{
     PrivilegedLedgerUsage, PrivilegedOperation, PrivilegedRateLimitError,
     PrivilegedRateLimitPolicy, DEFAULT_PRIVILEGED_OPERATION_LIMIT, DEFAULT_PRIVILEGED_TOTAL_LIMIT,
     MAX_PRIVILEGED_LIMIT_PER_LEDGER, PRIVILEGED_RATE_LIMIT_VERSION,
+};
+pub use storage_layout::{
+    is_reviewed_layout_migration, next_layout_step, storage_layout_status,
+    StorageLayoutCompatibility, StorageLayoutStatus, ISSUER_REGISTRY_STORAGE_LAYOUT,
+    LEGACY_STORAGE_LAYOUT, PROOF_REGISTRY_STORAGE_LAYOUT, PROTOCOL_CONFIG_STORAGE_LAYOUT,
+    STORAGE_LAYOUT_STATUS_VERSION,
 };
 pub use storage_namespace_versions::{
     begin_namespace_advance, complete_namespace_advance, storage_namespace_status,
@@ -294,7 +294,11 @@ pub struct HistoryEnvelope {
     pub total_records: u32,
 }
 
-pub fn make_query_envelope_header(env: &Env, config_version: u32, successor_epoch: u64) -> QueryEnvelopeHeader {
+pub fn make_query_envelope_header(
+    env: &Env,
+    config_version: u32,
+    successor_epoch: u64,
+) -> QueryEnvelopeHeader {
     QueryEnvelopeHeader {
         schema_version: QUERY_ENVELOPE_SCHEMA_VERSION,
         contract_address: env.current_contract_address(),
@@ -396,13 +400,7 @@ pub struct GenesisRecord {
     pub initialized_at_ledger: u32,
 }
 
-/// Bounded record of an auxiliary proof payload accepted alongside a
-/// registration. Only the length and a commitment hash are kept on-chain;
-/// the raw payload itself is never stored, so resource use stays bounded
-/// regardless of the configured schema limit.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-// Added ProofRegistrationInput struct for batch registration
+/// Input for batch proof registration operations.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProofRegistrationInput {
@@ -415,13 +413,13 @@ pub struct ProofRegistrationInput {
     pub proof_type: BytesN<32>,
 }
 
-// Original ProofPayloadRecord definition follows
+/// Bounded record of an auxiliary proof payload accepted alongside a
+/// registration. Only the length and a commitment hash are kept on-chain;
+/// the raw payload itself is never stored, so resource use stays bounded
+/// regardless of the configured schema limit.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProofPayloadRecord {
-    /// Length in bytes of the auxiliary payload supplied at registration.
-    pub payload_len: u32,
-    /// SHA-256 hash of the auxiliary payload.
-    pub payload_hash: BytesN<32>,
-}
     /// Length in bytes of the auxiliary payload supplied at registration.
     pub payload_len: u32,
     /// SHA-256 hash of the auxiliary payload.
@@ -989,29 +987,29 @@ pub fn compute_invariant_checkpoint_receipt_hash(
     failure_reason: &Symbol,
 ) -> BytesN<32> {
     let mut payload = soroban_sdk::Bytes::new(env);
-    
+
     // Domain separation: network ID and contract address
     payload.append(&env.ledger().network_id().into());
     payload.append(&env.current_contract_address().to_xdr(env));
-    
+
     // Version header
     payload.extend_from_array(&INVARIANT_CHECKPOINT_RECEIPT_VERSION.to_be_bytes());
-    
+
     // Core fields
     payload.extend_from_array(wasm_hash.as_ref());
     payload.extend_from_array(&source_layout_version.to_be_bytes());
     payload.extend_from_array(&target_layout_version.to_be_bytes());
     payload.extend_from_array(&source_config_version.to_be_bytes());
     payload.extend_from_array(&target_config_version.to_be_bytes());
-    
+
     // Execution context
     payload.extend_from_array(&execution_ledger.to_be_bytes());
     payload.extend_from_array(&execution_timestamp.to_be_bytes());
-    
+
     // Result binding
     payload.extend_from_array(&invariant_result_status.to_be_bytes());
     payload.extend_from_array(failure_reason.to_xdr(env).as_ref());
-    
+
     // Finalize: SHA-256 hash
     env.crypto().sha256(&payload).into()
 }
@@ -1592,6 +1590,11 @@ pub const CONFIG_HISTORY_CAPACITY: u32 = 32;
 /// unbounded read.
 pub const MAX_CONFIG_HISTORY_PAGE: u32 = 20;
 
+/// Governed minimum cooldown between successive guardian rotations, in ledgers.
+/// Prevents rapid rotation attacks while allowing emergency response.
+/// ~1 day at 5s/ledger = 17,280 ledgers.
+pub const GUARDIAN_ROTATION_COOLDOWN_LEDGERS: u32 = 17_280;
+
 /// Category of a recorded protocol-config change. Distinct from the raw
 /// parameter value: history entries carry only this tag, a commitment to the
 /// changed value, and version/ledger metadata ? never the sensitive value
@@ -1913,17 +1916,20 @@ pub struct MultiActionProposal {
 /// Validates that a batch is within acceptable bounds.
 pub fn is_valid_multi_action_batch(batch: &MultiActionBatch) -> bool {
     let len = batch.actions.len() as u32;
-    
+
     if len == 0 || len > MAX_BATCH_ACTIONS {
         return false;
     }
-    
+
     let mut seen_categories: Vec<CriticalActionCategory> = Vec::new();
     for i in 0..len {
         if let Some(action) = batch.actions.get(i as usize) {
             let category = action.category();
-            if matches!(category, CriticalActionCategory::ProtocolConfigReplacement | 
-                                  CriticalActionCategory::IssuerRegistryReplacement) {
+            if matches!(
+                category,
+                CriticalActionCategory::ProtocolConfigReplacement
+                    | CriticalActionCategory::IssuerRegistryReplacement
+            ) {
                 return false;
             }
             for seen_cat in &seen_categories {
@@ -1934,7 +1940,7 @@ pub fn is_valid_multi_action_batch(batch: &MultiActionBatch) -> bool {
             let _ = seen_categories.push_back(category);
         }
     }
-    
+
     true
 }
 
@@ -2404,6 +2410,9 @@ pub struct IssuerRevocationTombstone {
     pub issuer_id_hash: BytesN<32>,
     pub revoked_at: u64,
     pub revoked_ledger: u32,
+    /// SHA-256 commitment over the canonical revocation reason. Never stores
+    /// raw reason text. The all-zero digest is rejected at registration.
+    pub reason_commitment: BytesN<32>,
 }
 
 #[contracttype]

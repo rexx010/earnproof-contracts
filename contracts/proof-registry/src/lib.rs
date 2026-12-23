@@ -5,36 +5,34 @@
 
 #[allow(unused_imports)]
 use earnproof_shared::{
+    build_feature_flags, build_features, compute_invariant_checkpoint_receipt_hash,
+    consent_withdrawal_commitment,
     deadlines::{is_future_expiry, is_proof_expired, is_reached, is_within_window},
-    build_feature_flags, build_features, BuildFeatures,
-    BatchCommitment, BatchDigest, BatchOperation,
-    consent_withdrawal_commitment, disclosure_consent_commitment, event_checkpoint,
-    signed_intent_domain, EventAccumulatorCheckpoint,
-    is_interface_compatible, AdminTransferState, AdminTransferStatus, ApprovalQuery,
-    ApprovalStatus, ArchivedProofRecord, BatchValidationError, BatchValidationReason,
-    BatchValidationResult, ConsentWithdrawalRecord, ContractError, DisputeActorClass,
-    DisputeFilingAnchor, DisputeFilingEligibility, DisputeFilingPolicy, DisputeFilingStatus,
-    DisputeRecord, DisputeStatus, EventDomain, EventSequenceRange, EvidenceBundleCommitment,
-    GenesisRecord, InterfaceVersion, MigrationStatus, PauseAcknowledgementRecord,
+    disclosure_consent_commitment, event_checkpoint, is_interface_compatible, signed_intent_domain,
+    AdminTransferState, AdminTransferStatus, ApprovalQuery, ApprovalStatus, ArchivedProofRecord,
+    BatchCommitment, BatchDigest, BatchOperation, BatchValidationError, BatchValidationReason,
+    BatchValidationResult, BuildFeatures, ConsentWithdrawalRecord, ContractError,
+    DisputeActorClass, DisputeFilingAnchor, DisputeFilingEligibility, DisputeFilingPolicy,
+    DisputeFilingStatus, DisputeRecord, DisputeStatus, EventAccumulatorCheckpoint, EventDomain,
+    EventSequenceRange, EvidenceBundleCommitment, GenesisRecord, InterfaceVersion,
+    InvariantCheckpointReceipt, MigrationStatus, PauseAcknowledgementRecord,
     PauseAcknowledgementRole, PauseScope, ProofError, ProofPayloadRecord, ProofPolicyVersions,
     ProofRecord, ProofRegistrationInput, ProofStatus, ProofValidity, ProofValidityDetails,
     SchemaPolicy, SchemaRateLimit, SchemaRateLimitUsage, SubjectNullifier, TtlStatus,
     UpgradeApproval, UpgradeApprovalMetadata, UpgradeApprovalRecord, UpgradeHistoryRecord,
     UpgradeReceipt, ADMIN_TRANSFER_EXPIRY_LEDGERS, BATCH_VALIDATION_RESULT_VERSION,
     CONFIG_DIGEST_VERSION, CONSENT_WITHDRAWAL_REASON_SUBJECT_REQUEST, CONSENT_WITHDRAWAL_VERSION,
-    EVENT_RANGE_VERSION, EVIDENCE_BUNDLE_COMMITMENT_VERSION, ISSUER_POLICY_ENCODING_VERSION,
-    LEGACY_COMMITMENT_ALGORITHM, MAX_CONSENT_WITHDRAWAL_PAGE, MAX_CONSENT_WITHDRAWAL_REASON,
-    MAX_MIGRATION_BATCH, MAX_PAUSE_ACKNOWLEDGEMENT_HISTORY_PAGE, MAX_PROOF_BATCH_SIZE,
-    MIGRATION_STATUS_VERSION, PROOF_POLICY_VERSIONS_VERSION, SHA256_COMMITMENT_ALGORITHM_V1,
-    TTL_EXTEND_TO_LEDGERS, TTL_THRESHOLD_LEDGERS, UPGRADE_APPROVAL_EXPIRY_LEDGERS,
-    UPGRADE_TIMELOCK_LEDGERS,
-    INVARIANT_CHECKPOINT_RECEIPT_VERSION, INVARIANT_STATUS_PASSED, INVARIANT_STATUS_FAILED,
-    INVARIANT_STATUS_BLOCKED, INVARIANT_CHECKPOINT_BUFFER_SIZE,
-    compute_invariant_checkpoint_receipt_hash, InvariantCheckpointReceipt,
+    EVENT_RANGE_VERSION, EVIDENCE_BUNDLE_COMMITMENT_VERSION, INVARIANT_CHECKPOINT_BUFFER_SIZE,
+    INVARIANT_CHECKPOINT_RECEIPT_VERSION, INVARIANT_STATUS_BLOCKED, INVARIANT_STATUS_FAILED,
+    INVARIANT_STATUS_PASSED, ISSUER_POLICY_ENCODING_VERSION, LEGACY_COMMITMENT_ALGORITHM,
+    MAX_CONSENT_WITHDRAWAL_PAGE, MAX_CONSENT_WITHDRAWAL_REASON, MAX_MIGRATION_BATCH,
+    MAX_PAUSE_ACKNOWLEDGEMENT_HISTORY_PAGE, MAX_PROOF_BATCH_SIZE, MIGRATION_STATUS_VERSION,
+    PROOF_POLICY_VERSIONS_VERSION, SHA256_COMMITMENT_ALGORITHM_V1, TTL_EXTEND_TO_LEDGERS,
+    TTL_THRESHOLD_LEDGERS, UPGRADE_APPROVAL_EXPIRY_LEDGERS, UPGRADE_TIMELOCK_LEDGERS,
 };
 use soroban_sdk::{
-    contract, contractclient, contractevent, contractimpl, contracttype, Address, Bytes, BytesN,
-    Env, Symbol, Vec, xdr::ToXdr,
+    contract, contractclient, contractevent, contractimpl, contracttype, xdr::ToXdr, Address,
+    Bytes, BytesN, Env, Symbol, Vec,
 };
 
 /// Minimum `issuer-registry` interface version this contract can bind to.
@@ -994,9 +992,10 @@ impl ProofRegistryContract {
         env.storage()
             .instance()
             .set(&DataKey::RegistryEpoch, &0_u32);
-        env.storage()
-            .instance()
-            .set(&DataKey::SuccessorEpoch, &earnproof_shared::SUCCESSOR_EPOCH_MIN);
+        env.storage().instance().set(
+            &DataKey::SuccessorEpoch,
+            &earnproof_shared::SUCCESSOR_EPOCH_MIN,
+        );
         let genesis = GenesisRecord {
             genesis_id: earnproof_shared::compute_genesis_id(&env, "earnproof_proof_registry"),
             initialized_at_ledger: env.ledger().sequence(),
@@ -9084,7 +9083,7 @@ mod test {
             &bytes(&env, 2),
             &issuer,
             &1,
-            &100,  // Short expiration
+            &100, // Short expiration
             &None,
             &bytes(&env, 1),
         );

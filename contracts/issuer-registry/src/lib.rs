@@ -1,17 +1,18 @@
 #![no_std]
 
 use earnproof_shared::{
-    deadlines::is_reached,
-    build_feature_flags, build_features, BuildFeatures,
-    AdminTransferState, AdminTransferStatus, CompromisedSigningKeyRecord, ContractError,
-    signed_intent_domain,
-    GenesisRecord, GovernanceAssignmentState, GovernanceRole, GovernanceRoleAssignment,
-    GovernanceRoleState, InterfaceVersion, IssuerAssuranceLevelCommitment, IssuerError,
+    build_feature_flags, build_features, compute_invariant_checkpoint_receipt_hash,
+    deadlines::is_reached, signed_intent_domain, AdminTransferState, AdminTransferStatus,
+    BuildFeatures, CompromisedSigningKeyRecord, ContractError, GenesisRecord,
+    GovernanceAssignmentState, GovernanceRole, GovernanceRoleAssignment, GovernanceRoleState,
+    InterfaceVersion, InvariantCheckpointReceipt, IssuerAssuranceLevelCommitment, IssuerError,
     IssuerPolicyCommitments, IssuerQueryStatus, IssuerRecord, IssuerRevocationResult,
     IssuerRevocationState, IssuerRevocationTombstone, IssuerStatus, IssuerStatusResult,
     MigrationStatus, RotationRecord, SigningKeyCommitment, SigningKeyLifecycleRecord,
     SigningKeyLifecycleTransition, TtlStatus, UpgradeApproval, UpgradeReceipt,
-    ADMIN_TRANSFER_EXPIRY_LEDGERS, ISSUER_ASSURANCE_COMMITMENT_VERSION,
+    ADMIN_TRANSFER_EXPIRY_LEDGERS, INVARIANT_CHECKPOINT_BUFFER_SIZE,
+    INVARIANT_CHECKPOINT_RECEIPT_VERSION, INVARIANT_STATUS_BLOCKED, INVARIANT_STATUS_FAILED,
+    INVARIANT_STATUS_PASSED, ISSUER_ASSURANCE_COMMITMENT_VERSION,
     ISSUER_ASSURANCE_HISTORY_CAPACITY, ISSUER_REGISTRY_INTERFACE_VERSION,
     ISSUER_REVOCATION_TOMBSTONE_VERSION, MAX_GOVERNANCE_ROLE_ACTIVATION_DELAY_LEDGERS,
     MAX_ISSUER_ASSURANCE_HISTORY_PAGE, MAX_ISSUER_ASSURANCE_LEVEL, MAX_ISSUER_STATUS_BATCH,
@@ -19,11 +20,10 @@ use earnproof_shared::{
     METADATA_REVISION_INITIAL, MIGRATION_STATUS_VERSION, SIGNING_KEY_LIFECYCLE_HISTORY_CAPACITY,
     TTL_EXTEND_TO_LEDGERS, TTL_THRESHOLD_LEDGERS, UPGRADE_APPROVAL_EXPIRY_LEDGERS,
     UPGRADE_TIMELOCK_LEDGERS,
-    INVARIANT_CHECKPOINT_RECEIPT_VERSION, INVARIANT_STATUS_PASSED, INVARIANT_STATUS_FAILED,
-    INVARIANT_STATUS_BLOCKED, INVARIANT_CHECKPOINT_BUFFER_SIZE,
-    compute_invariant_checkpoint_receipt_hash, InvariantCheckpointReceipt,
 };
-use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, BytesN, Env, Symbol, Vec};
+use soroban_sdk::{
+    contract, contractevent, contractimpl, contracttype, Address, BytesN, Env, Symbol, Vec,
+};
 
 const ISSUER_ROTATION_EXPIRY_LEDGERS: u32 = 518_400;
 const MAX_BULK_SUSPENSION_BATCH: u32 = 20;
@@ -664,9 +664,10 @@ impl IssuerRegistryContract {
         // features. Capacity defaults to unlimited so pre-existing behaviour is
         // preserved until an admin sets a real bound.
         env.storage().instance().set(&DataKey::IssuerEpoch, &0_u64);
-        env.storage()
-            .instance()
-            .set(&DataKey::SuccessorEpoch, &earnproof_shared::SUCCESSOR_EPOCH_MIN);
+        env.storage().instance().set(
+            &DataKey::SuccessorEpoch,
+            &earnproof_shared::SUCCESSOR_EPOCH_MIN,
+        );
         env.storage()
             .instance()
             .set(&DataKey::MaxActiveIssuers, &u32::MAX);
@@ -1008,14 +1009,14 @@ impl IssuerRegistryContract {
         env.storage()
             .instance()
             .remove(&DataKey::SuccessorNomination);
-        
+
         // Increment successor epoch to prevent rollback to pre-activation state
         let current_epoch = Self::get_successor_epoch(env.clone());
         let new_epoch = current_epoch.saturating_add(1);
         env.storage()
             .instance()
             .set(&DataKey::SuccessorEpoch, &new_epoch);
-        
+
         // Bump issuer epoch to mark governance state transition
         let issuer_epoch: u64 = env
             .storage()
@@ -1025,7 +1026,7 @@ impl IssuerRegistryContract {
         env.storage()
             .instance()
             .set(&DataKey::IssuerEpoch, &issuer_epoch.saturating_add(1));
-        
+
         ContractDecommissioned {
             proposal_id,
             old_instance: env.current_contract_address(),
@@ -2150,19 +2151,27 @@ impl IssuerRegistryContract {
         if issuer.status == IssuerStatus::Revoked {
             return Err(IssuerError::IssuerRevoked);
         }
+
+        // Validate assurance level transition
         let current_key = DataKey::IssuerAssurance(issuer_id.clone());
-        if env
+        let current_assurance = env
             .storage()
             .persistent()
-            .get::<_, IssuerAssuranceLevelCommitment>(&current_key)
-            .map(|current| {
-                current.commitment_version == commitment_version
-                    && current.assurance_level == assurance_level
-            })
-            .unwrap_or(false)
-        {
-            return Err(IssuerError::InvalidTransition);
+            .get::<_, IssuerAssuranceLevelCommitment>(&current_key);
+
+        // Check transition validity
+        if let Some(current) = current_assurance.as_ref() {
+            if current.commitment_version == commitment_version
+                && current.assurance_level == assurance_level
+            {
+                // Explicit rule: Repeating the exact same level is rejected
+                return Err(IssuerError::InvalidTransition);
+            }
+            // Explicit rule: Any level change (increase or decrease) is permitted
+            // as long as the new level is in valid range [1, 255] and differs from current
         }
+        // Explicit rule: Initial assurance assignment is always permitted
+
         let sequence_key = DataKey::IssuerAssuranceSequence(issuer_id.clone());
         let sequence = env
             .storage()
@@ -3721,6 +3730,7 @@ impl IssuerRegistryContract {
                     issuer_id_hash: issuer_id_hash.clone(),
                     revoked_at: now,
                     revoked_ledger: effective_ledger,
+                    reason_commitment: reason_commitment.clone(),
                 };
                 env.storage().persistent().set(&tombstone_key, &tombstone);
                 Self::extend_tombstone_ttl(env.clone(), &tombstone_key);
@@ -4154,7 +4164,8 @@ mod test {
 
         // Decommission the contract
         client.nominate_successor(&admin);
-        env.ledger().set_sequence_number(env.ledger().sequence() + 1);
+        env.ledger()
+            .set_sequence_number(env.ledger().sequence() + 1);
         client.activate_successor(&bytes(&env, 0x99));
 
         // Revocation query should still work after decommission
@@ -4182,7 +4193,8 @@ mod test {
 
         // Decommission
         client.nominate_successor(&admin);
-        env.ledger().set_sequence_number(env.ledger().sequence() + 1);
+        env.ledger()
+            .set_sequence_number(env.ledger().sequence() + 1);
         client.activate_successor(&bytes(&env, 0x99));
 
         // Query should extend TTL (no error should occur)
@@ -4216,7 +4228,8 @@ mod test {
 
         // Decommission
         client.nominate_successor(&admin);
-        env.ledger().set_sequence_number(env.ledger().sequence() + 1);
+        env.ledger()
+            .set_sequence_number(env.ledger().sequence() + 1);
         client.activate_successor(&bytes(&env, 0x99));
 
         // Batch query should still work
