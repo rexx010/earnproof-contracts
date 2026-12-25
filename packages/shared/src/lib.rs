@@ -51,6 +51,10 @@ pub use deployment_identity::{
     dependency_identity_matches, deployment_identity, deployment_identity_commitment,
     is_valid_deployment_domain, DeploymentIdentity, DEPLOYMENT_IDENTITY_VERSION,
 };
+pub use query_snapshot::{
+    build_snapshot_id, validate_snapshot, QuerySnapshotId, SnapshotError, MAX_SNAPSHOT_DOMAINS,
+    QUERY_SNAPSHOT_VERSION,
+};
 pub use migration_state_roots::{
     advance_migration_roots, begin_migration_roots, complete_migration_roots,
     compute_checkpoint_root, MigrationRootError, MigrationStateRoots, MIGRATION_STATE_ROOT_DOMAIN,
@@ -134,6 +138,45 @@ pub const MIGRATION_STATUS_VERSION: u32 = 1;
 
 /// Maximum number of records a single migration invocation may commit.
 pub const MAX_MIGRATION_BATCH: u32 = 100;
+
+/// Version tag for [`StorageRentBudget`] encoding.
+pub const STORAGE_RENT_BUDGET_VERSION: u32 = 1;
+
+/// Per-contract storage rent budget configuration.
+///
+/// ## Issue #423: Publish Storage Rent Budgets Per Contract
+///
+/// This struct represents an informational storage rent budget published by
+/// each contract. It does **not** represent actual rent payment or reservation.
+///
+/// ### Purpose
+///
+/// - Provides visibility into expected storage costs
+/// - Allows operators to plan rent top-ups
+/// - Enables monitoring and alerting on storage usage
+///
+### Semantics
+///
+/// - **Informational only**: Setting a budget does not pay or reserve rent
+/// - **Per-contract**: Each contract maintains its own budget independently
+/// - **Units**: `budget_stroops` is expressed in stroops (1 stroop = 0.0000001 XLM)
+/// - **Validation**: Budgets must be non-negative and within reasonable bounds
+///
+/// ### Storage
+///
+/// Stored in instance storage with DataKey::StorageRentBudget.
+/// Updated via admin-only `set_storage_rent_budget` method.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageRentBudget {
+    /// Encoding version for forward compatibility
+    pub version: u32,
+    /// Rent budget in stroops (1 XLM = 10^7 stroops)
+    /// Informational only - does not reserve or pay rent
+    pub budget_stroops: i64,
+    /// Ledger sequence when this budget was last updated
+    pub last_updated_ledger: u32,
+}
 
 /// Maximum number of proofs a single batch registration or batch revocation
 /// call may contain. Bounded not just by CPU/memory but by Soroban's
@@ -354,6 +397,44 @@ pub const EVIDENCE_BUNDLE_COMMITMENT_VERSION: u32 = 1;
 /// Current encoding version for governed proof-dispute filing windows.
 pub const DISPUTE_FILING_POLICY_VERSION: u32 = 1;
 
+/// Authorization expiration safety margin (issue #407).
+///
+/// Assumption/defaults (recorded): default 720 ledgers, min 1, max 7200.
+/// Contracts cannot inspect Soroban auth-entry expiration from contract code;
+/// this margin is enforced only for contract-controlled time-limited operation
+/// windows (proposal/approval/nomination expiries) at creation time.
+pub const DEFAULT_AUTH_EXPIRATION_SAFETY_MARGIN_LEDGERS: u32 = 720;
+pub const MIN_AUTH_EXPIRATION_SAFETY_MARGIN_LEDGERS: u32 = 1;
+pub const MAX_AUTH_EXPIRATION_SAFETY_MARGIN_LEDGERS: u32 = 7_200;
+
+pub fn validate_auth_expiration_safety_margin(margin: u32) -> Result<(), ContractError> {
+    if !(MIN_AUTH_EXPIRATION_SAFETY_MARGIN_LEDGERS..=MAX_AUTH_EXPIRATION_SAFETY_MARGIN_LEDGERS)
+        .contains(&margin)
+    {
+        return Err(ContractError::InvalidTimingConfig);
+    }
+    Ok(())
+}
+
+/// Rejects a contract-created deadline that is at or inside the unsafe margin.
+/// `deadline_ledger` is the first/last ledger boundary used by existing
+/// `is_reached` semantics (deadline reached at/after this ledger).
+pub fn ensure_deadline_outside_auth_expiration_margin(
+    current_ledger: u32,
+    deadline_ledger: u32,
+    margin_ledgers: u32,
+) -> Result<(), ContractError> {
+    validate_auth_expiration_safety_margin(margin_ledgers)?;
+    let min_deadline = current_ledger
+        .checked_add(margin_ledgers)
+        .ok_or(ContractError::InvalidTimingConfig)?;
+    // reject at or below the margin before any state change
+    if deadline_ledger <= min_deadline {
+        return Err(ContractError::InvalidTimingConfig);
+    }
+    Ok(())
+}
+
 /// Governed, fixed-size issuance policy for one schema version.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -419,10 +500,7 @@ pub struct ProofRegistrationInput {
     pub proof_type: BytesN<32>,
 }
 
-/// Bounded record of an auxiliary proof payload accepted alongside a
-/// registration. Only the length and a commitment hash are kept on-chain;
-/// the raw payload itself is never stored, so resource use stays bounded
-/// regardless of the configured schema limit.
+/// Record for an auxiliary payload commitment stored alongside a proof.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProofPayloadRecord {
@@ -450,6 +528,49 @@ pub struct EvidenceBundleCommitment {
     pub version: u32,
     pub algorithm: u32,
     pub hash: BytesN<32>,
+}
+
+/// Soroban-contracttype-safe optional evidence bundle commitment.
+///
+/// Why not `Option<EvidenceBundleCommitment>`?
+/// On `soroban-sdk = 27.0.0` with `testutils` enabled, `#[contracttype]`
+/// structs containing `Option<custom contracttype>` fail to compile in test
+/// builds (E0277: missing `ScVal` conversion for the Option inner type).
+/// `cargo check --lib` may pass but `--tests/--all-targets` does not, which
+/// breaks workspace CI. A custom enum compiles in both lib and test builds and
+/// keeps the same on-chain meaning (absent/present).
+///
+/// Format/API note: this is a stored/XDR format choice for fields that carry an
+/// optional evidence bundle. It is layout-compatible between test and wasm
+/// builds because the same type is used in both. If a deployment already stored
+/// `Option<EvidenceBundleCommitment>` for these fields, a migration would be
+/// required before upgrading (none known; develop was not buildable/deployed in
+/// this state).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MaybeEvidenceBundle {
+    None,
+    Some(EvidenceBundleCommitment),
+}
+
+impl MaybeEvidenceBundle {
+    pub fn is_some(&self) -> bool {
+        matches!(self, MaybeEvidenceBundle::Some(_))
+    }
+
+    pub fn into_option(self) -> Option<EvidenceBundleCommitment> {
+        match self {
+            MaybeEvidenceBundle::Some(b) => Option::Some(b),
+            MaybeEvidenceBundle::None => Option::None,
+        }
+    }
+
+    pub fn from_option(opt: Option<EvidenceBundleCommitment>) -> Self {
+        match opt {
+            Option::Some(b) => MaybeEvidenceBundle::Some(b),
+            Option::None => MaybeEvidenceBundle::None,
+        }
+    }
 }
 
 /// Immutable lifecycle timestamp used as the origin of a dispute filing window.
@@ -995,26 +1116,53 @@ pub fn compute_invariant_checkpoint_receipt_hash(
     let mut payload = soroban_sdk::Bytes::new(env);
 
     // Domain separation: network ID and contract address
-    payload.append(&env.ledger().network_id().into());
+    payload.append(&soroban_sdk::Bytes::from_array(
+        env,
+        &env.ledger().network_id().to_array(),
+    ));
     payload.append(&env.current_contract_address().to_xdr(env));
 
     // Version header
-    payload.extend_from_array(&INVARIANT_CHECKPOINT_RECEIPT_VERSION.to_be_bytes());
+    payload.append(&soroban_sdk::Bytes::from_array(
+        env,
+        &INVARIANT_CHECKPOINT_RECEIPT_VERSION.to_be_bytes(),
+    ));
 
     // Core fields
-    payload.extend_from_array(wasm_hash.as_ref());
-    payload.extend_from_array(&source_layout_version.to_be_bytes());
-    payload.extend_from_array(&target_layout_version.to_be_bytes());
-    payload.extend_from_array(&source_config_version.to_be_bytes());
-    payload.extend_from_array(&target_config_version.to_be_bytes());
+    payload.append(&soroban_sdk::Bytes::from_array(env, &wasm_hash.to_array()));
+    payload.append(&soroban_sdk::Bytes::from_array(
+        env,
+        &source_layout_version.to_be_bytes(),
+    ));
+    payload.append(&soroban_sdk::Bytes::from_array(
+        env,
+        &target_layout_version.to_be_bytes(),
+    ));
+    payload.append(&soroban_sdk::Bytes::from_array(
+        env,
+        &source_config_version.to_be_bytes(),
+    ));
+    payload.append(&soroban_sdk::Bytes::from_array(
+        env,
+        &target_config_version.to_be_bytes(),
+    ));
 
     // Execution context
-    payload.extend_from_array(&execution_ledger.to_be_bytes());
-    payload.extend_from_array(&execution_timestamp.to_be_bytes());
+    payload.append(&soroban_sdk::Bytes::from_array(
+        env,
+        &execution_ledger.to_be_bytes(),
+    ));
+    payload.append(&soroban_sdk::Bytes::from_array(
+        env,
+        &execution_timestamp.to_be_bytes(),
+    ));
 
     // Result binding
-    payload.extend_from_array(&invariant_result_status.to_be_bytes());
-    payload.extend_from_array(failure_reason.to_xdr(env).as_ref());
+    payload.append(&soroban_sdk::Bytes::from_array(
+        env,
+        &invariant_result_status.to_be_bytes(),
+    ));
+    payload.append(&failure_reason.to_xdr(env));
 
     // Finalize: SHA-256 hash
     env.crypto().sha256(&payload).into()
@@ -1353,6 +1501,9 @@ pub enum ProofError {
     InvalidConsentWithdrawalReason = 331,
     /// The requested event domain is not reported by this contract.
     UnsupportedEventDomain = 332,
+    /// Caller pinned a revocation policy version that does not match the
+    /// registry's current version.
+    StalePolicyVersion = 339,
     /// The evidence bundle algorithm or encoding version is unsupported.
     EvidenceBundleUnsupported = 333,
     /// The evidence bundle commitment hash is all zeros.
@@ -1601,7 +1752,7 @@ pub const MAX_CONFIG_HISTORY_PAGE: u32 = 20;
 
 /// Governed minimum cooldown between successive guardian rotations, in ledgers.
 /// Prevents rapid rotation attacks while allowing emergency response.
-/// ~1 day at 5s/ledger = 17,280 ledgers.
+/// About one day at five seconds per ledger.
 pub const GUARDIAN_ROTATION_COOLDOWN_LEDGERS: u32 = 17_280;
 
 /// Category of a recorded protocol-config change. Distinct from the raw
@@ -1704,7 +1855,7 @@ pub struct SchemaActivationNotice {
     pub schema_version: u32,
     pub proposed_at: u64,
     pub activates_at: u64,
-    pub evidence_bundle: Option<EvidenceBundleCommitment>,
+    pub evidence_bundle: MaybeEvidenceBundle,
     pub minimum_notice_seconds: u64,
 }
 
@@ -1924,32 +2075,31 @@ pub struct MultiActionProposal {
 
 /// Validates that a batch is within acceptable bounds.
 pub fn is_valid_multi_action_batch(batch: &MultiActionBatch) -> bool {
-    let len = batch.actions.len() as u32;
-
+    let len = batch.actions.len();
     if len == 0 || len > MAX_BATCH_ACTIONS {
         return false;
     }
-
-    let mut seen_categories: Vec<CriticalActionCategory> = Vec::new();
+    // no duplicate categories; no replacement actions in a batch
     for i in 0..len {
-        if let Some(action) = batch.actions.get(i as usize) {
-            let category = action.category();
-            if matches!(
-                category,
-                CriticalActionCategory::ProtocolConfigReplacement
-                    | CriticalActionCategory::IssuerRegistryReplacement
-            ) {
-                return false;
-            }
-            for seen_cat in &seen_categories {
-                if *seen_cat == category {
+        let Some(action) = batch.actions.get(i) else {
+            return false;
+        };
+        let category = action.category();
+        if matches!(
+            category,
+            CriticalActionCategory::ProtocolConfigReplacement
+                | CriticalActionCategory::IssuerRegistryReplacement
+        ) {
+            return false;
+        }
+        for j in 0..i {
+            if let Some(prev) = batch.actions.get(j) {
+                if prev.category() == category {
                     return false;
                 }
             }
-            let _ = seen_categories.push_back(category);
         }
     }
-
     true
 }
 
@@ -2139,16 +2289,18 @@ pub fn signed_intent_domain(
     operation: &Symbol,
     contract_version: u32,
 ) -> BytesN<32> {
-    env.crypto().sha256(
-        &(
-            Symbol::new(env, "earnproof_signed_intent"),
-            env.current_contract_address(),
-            interface_version,
-            operation.clone(),
-            contract_version,
+    env.crypto()
+        .sha256(
+            &(
+                Symbol::new(env, "earnproof_signed_intent"),
+                env.current_contract_address(),
+                interface_version,
+                operation.clone(),
+                contract_version,
+            )
+                .to_xdr(env),
         )
-            .to_xdr(env),
-    )
+        .into()
 }
 
 /// Event domains for which a contract reports a sequence range. Every event
@@ -2186,6 +2338,44 @@ pub struct EventSequenceRange {
 /// Checkpoint sequence for `latest_emitted`.
 pub const fn event_checkpoint(latest_emitted: u64) -> u64 {
     latest_emitted - latest_emitted % EVENT_CHECKPOINT_INTERVAL
+}
+
+/// Safely increments an event sequence number with explicit overflow behavior.
+///
+/// ## Issue #424: Event Sequence Overflow Behavior
+///
+/// Event sequences use `u64` and must reject overflow deterministically rather
+/// than wrapping silently. This checked increment returns an error when
+/// attempting to advance beyond `u64::MAX`, ensuring sequence integrity and
+/// preventing duplicate or invalid sequence numbers.
+///
+/// ### Overflow Policy
+///
+/// - Normal increments succeed and return the next sequence number
+/// - Attempting to increment `u64::MAX` returns `ContractError::InvalidState`
+/// - The error is deterministic: retrying the same increment always fails
+/// - State remains consistent: failed increments do not modify storage
+///
+/// ### Usage
+///
+/// ```ignore
+/// let next_seq = checked_increment_event_sequence(current_seq)?;
+/// storage.set(&DataKey::EventSequence(domain), &next_seq);
+/// emit_event_with_sequence(next_seq);
+/// ```
+///
+/// ## Returns
+///
+/// - `Ok(next)` where `next = current + 1`, when `current < u64::MAX`
+/// - `Err(ContractError::InvalidState)` when `current == u64::MAX`
+///
+/// ## Panics
+///
+/// Never panics. All failure paths return Result.
+pub fn checked_increment_event_sequence(current: u64) -> Result<u64, ContractError> {
+    current
+        .checked_add(1)
+        .ok_or(ContractError::InvalidState)
 }
 
 // ?? disclosure consent withdrawal records (issue #301) ?????????????????????
@@ -2411,7 +2601,7 @@ pub struct IssuerStatusResult {
 }
 
 /// Minimal durable evidence that an issuer identifier was revoked. It excludes
-/// addresses, metadata, policy commitments, and revocation reasons.
+/// addresses, metadata, policy commitments, and raw revocation reasons.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IssuerRevocationTombstone {
@@ -2661,6 +2851,9 @@ pub struct ProofRecord {
     /// field is fixed at registration and is never mutated afterward ? there
     /// is no operation that moves it, earlier or later.
     pub activates_at: u64,
+    /// Committed off-chain evidence bundle. Absent until
+    /// `commit_evidence_bundle` is called; never cleared after that.
+    pub evidence_bundle: MaybeEvidenceBundle,
 }
 
 /// The full validity state of a proof, distinguishing every reason a proof
@@ -2883,7 +3076,7 @@ pub struct ArchivedProofRecord {
     pub schema_version: u32,
     pub expired_at: u64,
     pub archived_at: u64,
-    pub evidence_bundle: Option<EvidenceBundleCommitment>,
+    pub evidence_bundle: MaybeEvidenceBundle,
 }
 
 /// On-chain record of an approved-but-not-yet-executed contract upgrade,
@@ -3511,3 +3704,6 @@ pub mod test_utils {
         }
     }
 }
+
+#[cfg(test)]
+mod invariant_checkpoint_receipt_hash_tests;

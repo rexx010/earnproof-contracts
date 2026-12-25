@@ -32,9 +32,11 @@ mod expiry;
 #[cfg(test)]
 mod restoration;
 
-mod amplification;
 #[cfg(test)]
 mod temporary;
+
+#[cfg(test)]
+mod amplification;
 
 /// TTL Expiration and Restoration Boundary Tests
 ///

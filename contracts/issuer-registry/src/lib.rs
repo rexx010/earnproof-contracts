@@ -3,22 +3,22 @@
 use earnproof_shared::{
     build_feature_flags, build_features, compute_invariant_checkpoint_receipt_hash,
     deadlines::is_reached, signed_intent_domain, AdminTransferState, AdminTransferStatus,
-    BuildFeatures, CompromisedSigningKeyRecord, ContractError, GenesisRecord,
-    GovernanceAssignmentState, GovernanceRole, GovernanceRoleAssignment, GovernanceRoleState,
-    InterfaceVersion, InvariantCheckpointReceipt, IssuerAssuranceLevelCommitment, IssuerError,
-    IssuerPolicyCommitments, IssuerQueryStatus, IssuerRecord, IssuerRevocationResult,
-    IssuerRevocationState, IssuerRevocationTombstone, IssuerStatus, IssuerStatusResult,
-    MigrationStatus, PendingIssuerAssuranceDowngrade, RotationRecord, SigningKeyCommitment,
-    SigningKeyLifecycleRecord,
-    SigningKeyLifecycleTransition, TtlStatus, UpgradeApproval, UpgradeReceipt,
+    AssuranceDowngradeState, BuildFeatures, CompromisedSigningKeyRecord, ContractError,
+    GenesisRecord, GovernanceAssignmentState, GovernanceRole, GovernanceRoleAssignment,
+    GovernanceRoleState, InterfaceVersion, InvariantCheckpointReceipt,
+    IssuerAssuranceLevelCommitment, IssuerError, IssuerPolicyCommitments, IssuerQueryStatus,
+    IssuerRecord, IssuerRevocationResult, IssuerRevocationState, IssuerRevocationTombstone,
+    IssuerStatus, IssuerStatusResult, MigrationStatus, PendingIssuerAssuranceDowngrade,
+    RotationRecord, SigningKeyCommitment, SigningKeyLifecycleRecord, SigningKeyLifecycleTransition,
+    TtlStatus, UpgradeApproval, UpgradeReceipt, ADMIN_NOMINATION_COOLDOWN_LEDGERS,
     ADMIN_TRANSFER_EXPIRY_LEDGERS, INVARIANT_CHECKPOINT_BUFFER_SIZE,
     INVARIANT_CHECKPOINT_RECEIPT_VERSION, INVARIANT_STATUS_BLOCKED, INVARIANT_STATUS_FAILED,
     INVARIANT_STATUS_PASSED, ISSUER_ASSURANCE_COMMITMENT_VERSION,
     ISSUER_ASSURANCE_HISTORY_CAPACITY, ISSUER_REGISTRY_INTERFACE_VERSION,
     ISSUER_REVOCATION_TOMBSTONE_VERSION, MAX_ASSURANCE_DOWNGRADE_COOLDOWN_LEDGERS,
-    MAX_GOVERNANCE_ROLE_ACTIVATION_DELAY_LEDGERS,
-    MAX_ISSUER_ASSURANCE_HISTORY_PAGE, MAX_ISSUER_ASSURANCE_LEVEL, MAX_ISSUER_STATUS_BATCH,
-    MAX_MIGRATION_BATCH, MAX_SIGNING_KEY_COMPROMISE_HISTORY_PAGE, MAX_SIGNING_KEY_LIFECYCLE_PAGE,
+    MAX_GOVERNANCE_ROLE_ACTIVATION_DELAY_LEDGERS, MAX_ISSUER_ASSURANCE_HISTORY_PAGE,
+    MAX_ISSUER_ASSURANCE_LEVEL, MAX_ISSUER_STATUS_BATCH, MAX_MIGRATION_BATCH,
+    MAX_SIGNING_KEY_COMPROMISE_HISTORY_PAGE, MAX_SIGNING_KEY_LIFECYCLE_PAGE,
     METADATA_REVISION_INITIAL, MIGRATION_STATUS_VERSION, SIGNING_KEY_LIFECYCLE_HISTORY_CAPACITY,
     TTL_EXTEND_TO_LEDGERS, TTL_THRESHOLD_LEDGERS, UPGRADE_APPROVAL_EXPIRY_LEDGERS,
     UPGRADE_TIMELOCK_LEDGERS,
@@ -814,6 +814,11 @@ impl IssuerRegistryContract {
         let expires_at = nominated_at
             .checked_add(ADMIN_TRANSFER_EXPIRY_LEDGERS)
             .ok_or(ContractError::InvalidTimingConfig)?;
+        earnproof_shared::ensure_deadline_outside_auth_expiration_margin(
+            nominated_at,
+            expires_at,
+            earnproof_shared::DEFAULT_AUTH_EXPIRATION_SAFETY_MARGIN_LEDGERS,
+        )?;
         env.storage()
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
@@ -855,16 +860,24 @@ impl IssuerRegistryContract {
         Ok(())
     }
 
+    /// Cancels a pending admin nomination.
+    ///
+    /// Semantics (deterministic): current admin only; requires an existing
+    /// nomination; allowed only while `Pending` (expired nominations use
+    /// `cleanup_expired_admin_transfer`); clears nomination state and emits
+    /// `AdminTransferCancelled`; replay after success fails with `NotFound`.
     pub fn cancel_admin_transfer(env: Env) -> Result<(), ContractError> {
         Self::ensure_not_decommissioned(&env).map_err(|_| ContractError::InvalidState)?;
         let admin = Self::get_admin(env.clone())?;
         Self::require_auth(&admin);
 
-        let pending_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::PendingAdmin)
-            .ok_or(ContractError::NotFound)?;
+        let status = Self::get_admin_transfer_status(env.clone());
+        match status.state {
+            AdminTransferState::Absent => return Err(ContractError::NotFound),
+            AdminTransferState::Expired => return Err(ContractError::AdminNominationExpired),
+            AdminTransferState::Pending => {}
+        }
+        let pending_admin = status.pending_admin.ok_or(ContractError::NotFound)?;
         Self::clear_admin_nomination(&env);
 
         AdminTransferCancelled {
@@ -2616,6 +2629,12 @@ impl IssuerRegistryContract {
         Self::require_auth(&record.issuer_address);
         let now_ledger = env.ledger().sequence();
         let expires_at_ledger = now_ledger.saturating_add(ISSUER_ROTATION_EXPIRY_LEDGERS);
+        // #407: reject operation window at/below default safety margin before state mutation.
+        earnproof_shared::ensure_deadline_outside_auth_expiration_margin(
+            now_ledger,
+            expires_at_ledger,
+            earnproof_shared::DEFAULT_AUTH_EXPIRATION_SAFETY_MARGIN_LEDGERS,
+        )?;
         let pending = PendingIssuerRotation {
             old_address: record.issuer_address.clone(),
             new_address: new_address.clone(),

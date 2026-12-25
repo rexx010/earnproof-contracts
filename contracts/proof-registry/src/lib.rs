@@ -1878,7 +1878,7 @@ impl ProofRegistryContract {
             sequence_number,
             created_ledger,
             activates_at: 0,
-            evidence_bundle: None,
+            evidence_bundle: MaybeEvidenceBundle::None,
         };
 
         env.storage().persistent().set(&key, &record);
@@ -2116,7 +2116,7 @@ impl ProofRegistryContract {
             sequence_number,
             created_ledger,
             activates_at: 0,
-            evidence_bundle: None,
+            evidence_bundle: MaybeEvidenceBundle::None,
         };
         env.storage().persistent().set(&key, &record);
         Self::extend_proof_key_ttl(env.clone(), &key);
@@ -2287,7 +2287,7 @@ impl ProofRegistryContract {
             predecessor_id_hash: None,
             proof_type: None,
             sequence_number,
-            evidence_bundle: None,
+            evidence_bundle: MaybeEvidenceBundle::None,
         };
 
         env.storage().persistent().set(&key, &record);
@@ -2419,7 +2419,7 @@ impl ProofRegistryContract {
                 predecessor_id_hash: None,
                 proof_type: None,
                 sequence_number,
-                evidence_bundle: None,
+                evidence_bundle: MaybeEvidenceBundle::None,
             };
 
             env.storage().persistent().set(&key, &record);
@@ -2482,7 +2482,7 @@ impl ProofRegistryContract {
             return Err(ProofError::EvidenceBundleUnsupported);
         }
 
-        record.evidence_bundle = Some(bundle.clone());
+        record.evidence_bundle = MaybeEvidenceBundle::Some(bundle.clone());
         env.storage().persistent().set(&key, &record);
         Self::extend_proof_key_ttl(env.clone(), &key);
         let epoch = Self::bump_registry_epoch(&env);
@@ -2502,7 +2502,9 @@ impl ProofRegistryContract {
         env: Env,
         proof_id_hash: BytesN<32>,
     ) -> Result<Option<EvidenceBundleCommitment>, ProofError> {
-        Ok(Self::get_proof(env, proof_id_hash)?.evidence_bundle)
+        Ok(Self::get_proof(env, proof_id_hash)?
+            .evidence_bundle
+            .into_option())
     }
 
     pub fn revoke_proof(env: Env, proof_id_hash: BytesN<32>) -> Result<(), ProofError> {
@@ -3333,6 +3335,11 @@ impl ProofRegistryContract {
         let expires_at = nominated_at
             .checked_add(ADMIN_TRANSFER_EXPIRY_LEDGERS)
             .ok_or(ContractError::InvalidTimingConfig)?;
+        earnproof_shared::ensure_deadline_outside_auth_expiration_margin(
+            nominated_at,
+            expires_at,
+            earnproof_shared::DEFAULT_AUTH_EXPIRATION_SAFETY_MARGIN_LEDGERS,
+        )?;
         env.storage()
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
@@ -3374,16 +3381,24 @@ impl ProofRegistryContract {
         Ok(())
     }
 
+    /// Cancels a pending admin nomination.
+    ///
+    /// Semantics (deterministic): current admin only; requires an existing
+    /// nomination; allowed only while `Pending` (expired nominations use
+    /// `cleanup_expired_admin_transfer`); clears nomination state and emits
+    /// `AdminTransferCancelled`; replay after success fails with `NotFound`.
     pub fn cancel_admin_transfer(env: Env) -> Result<(), ContractError> {
         Self::ensure_not_decommissioned(&env).map_err(|_| ContractError::InvalidState)?;
         let admin = Self::get_admin(env.clone())?;
         Self::require_auth(&admin);
 
-        let pending_admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::PendingAdmin)
-            .ok_or(ContractError::NotFound)?;
+        let status = Self::get_admin_transfer_status(env.clone());
+        match status.state {
+            AdminTransferState::Absent => return Err(ContractError::NotFound),
+            AdminTransferState::Expired => return Err(ContractError::AdminNominationExpired),
+            AdminTransferState::Pending => {}
+        }
+        let pending_admin = status.pending_admin.ok_or(ContractError::NotFound)?;
         Self::clear_admin_nomination(&env);
 
         AdminTransferCancelled {
@@ -7316,7 +7331,7 @@ mod test {
             sequence_number: 0,
             created_ledger: 0,
             activates_at: 0,
-            evidence_bundle: None,
+            evidence_bundle: MaybeEvidenceBundle::None,
         };
         env.as_contract(&client.address, || {
             env.storage()
@@ -9646,6 +9661,33 @@ mod test {
             ProofValidity::Unknown
         );
     }
+
+    
+#[test]
+fn register_proofs_batch_rolls_back_when_later_entry_is_expired() {
+    let (env, client, _pc, _ir, _ir_id) = setup();
+    let issuer = Address::from_str(&env, ISSUER);
+    let now = env.ledger().timestamp();
+
+    let mut batch = soroban_sdk::Vec::new(&env);
+
+    // First entry is valid.
+    batch.push_back(batch_input(&env, 31, 2_000));
+
+    // Second entry is expired.
+    batch.push_back(batch_input(&env, 32, now));
+
+    let result = client.try_register_proofs_batch(&batch, &issuer);
+
+    assert_eq!(result, Err(Ok(ProofError::ProofExpired)));
+
+    // Neither entry should remain registered after the failed batch.
+    assert!(!client.is_valid_proof(&bytes(&env, 31)));
+    assert!(!client.is_valid_proof(&bytes(&env, 32)));
+
+    // Failed registration must not advance the registry epoch.
+    assert_eq!(client.get_registry_epoch(), 0);
+}
 
     #[test]
     fn proof_validity_reports_revoked() {
