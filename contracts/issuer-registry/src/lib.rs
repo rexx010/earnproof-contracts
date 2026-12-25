@@ -8,13 +8,15 @@ use earnproof_shared::{
     InterfaceVersion, InvariantCheckpointReceipt, IssuerAssuranceLevelCommitment, IssuerError,
     IssuerPolicyCommitments, IssuerQueryStatus, IssuerRecord, IssuerRevocationResult,
     IssuerRevocationState, IssuerRevocationTombstone, IssuerStatus, IssuerStatusResult,
-    MigrationStatus, RotationRecord, SigningKeyCommitment, SigningKeyLifecycleRecord,
+    MigrationStatus, PendingIssuerAssuranceDowngrade, RotationRecord, SigningKeyCommitment,
+    SigningKeyLifecycleRecord,
     SigningKeyLifecycleTransition, TtlStatus, UpgradeApproval, UpgradeReceipt,
     ADMIN_TRANSFER_EXPIRY_LEDGERS, INVARIANT_CHECKPOINT_BUFFER_SIZE,
     INVARIANT_CHECKPOINT_RECEIPT_VERSION, INVARIANT_STATUS_BLOCKED, INVARIANT_STATUS_FAILED,
     INVARIANT_STATUS_PASSED, ISSUER_ASSURANCE_COMMITMENT_VERSION,
     ISSUER_ASSURANCE_HISTORY_CAPACITY, ISSUER_REGISTRY_INTERFACE_VERSION,
-    ISSUER_REVOCATION_TOMBSTONE_VERSION, MAX_GOVERNANCE_ROLE_ACTIVATION_DELAY_LEDGERS,
+    ISSUER_REVOCATION_TOMBSTONE_VERSION, MAX_ASSURANCE_DOWNGRADE_COOLDOWN_LEDGERS,
+    MAX_GOVERNANCE_ROLE_ACTIVATION_DELAY_LEDGERS,
     MAX_ISSUER_ASSURANCE_HISTORY_PAGE, MAX_ISSUER_ASSURANCE_LEVEL, MAX_ISSUER_STATUS_BATCH,
     MAX_MIGRATION_BATCH, MAX_SIGNING_KEY_COMPROMISE_HISTORY_PAGE, MAX_SIGNING_KEY_LIFECYCLE_PAGE,
     METADATA_REVISION_INITIAL, MIGRATION_STATUS_VERSION, SIGNING_KEY_LIFECYCLE_HISTORY_CAPACITY,
@@ -70,6 +72,7 @@ enum DataKey {
     PendingAdmin,
     PendingAdminNominatedAt,
     PendingAdminExpiresAt,
+    LastAdminAcceptedAt,
     LatestUpgradeReceipt,
     /// Upgrade approval with temporal metadata (timelock and expiry).
     UpgradeApproval,
@@ -92,6 +95,11 @@ enum DataKey {
     IssuerAssurance(BytesN<32>),
     IssuerAssuranceHistory(BytesN<32>, u32),
     IssuerAssuranceSequence(BytesN<32>),
+    /// Governed minimum notice/cooldown in ledgers for non-emergency issuer
+    /// assurance downgrades. Defaults to 0 for backward compatibility.
+    AssuranceDowngradeCooldown,
+    /// Scheduled non-emergency assurance downgrade for an issuer.
+    PendingIssuerAssuranceDowngrade(BytesN<32>),
     /// Monotonic epoch, advanced once per externally visible issuer mutation.
     /// Off-chain consumers poll it as a cheap cache-invalidation signal.
     IssuerEpoch,
@@ -344,6 +352,39 @@ pub struct IssuerAssuranceLevelChanged {
     pub effective_ledger: u32,
     pub sequence: u32,
     pub changed_by: Address,
+    pub epoch: u64,
+}
+
+/// Emitted when the governed notice/cooldown for non-emergency assurance
+/// downgrades changes.
+#[contractevent]
+pub struct AssuranceDowngradeCooldownChanged {
+    pub previous_cooldown_ledgers: u32,
+    pub new_cooldown_ledgers: u32,
+    pub changed_by: Address,
+}
+
+/// Emitted when a non-emergency issuer assurance downgrade is scheduled.
+#[contractevent]
+pub struct IssuerAssuranceDowngradeScheduled {
+    pub issuer_id_hash: BytesN<32>,
+    pub commitment_version: u32,
+    pub current_assurance_level: u32,
+    pub target_assurance_level: u32,
+    pub scheduled_at_ledger: u32,
+    pub effective_ledger: u32,
+    pub cooldown_ledgers: u32,
+    pub scheduled_by: Address,
+    pub epoch: u64,
+}
+
+/// Emitted when a pending non-emergency issuer assurance downgrade is cancelled.
+#[contractevent]
+pub struct IssuerAssuranceDowngradeCancelled {
+    pub issuer_id_hash: BytesN<32>,
+    pub target_assurance_level: u32,
+    pub effective_ledger: u32,
+    pub cancelled_by: Address,
     pub epoch: u64,
 }
 
@@ -677,6 +718,9 @@ impl IssuerRegistryContract {
         env.storage()
             .instance()
             .set(&DataKey::ReactivationCooldown, &0_u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::AssuranceDowngradeCooldown, &0_u32);
         Self::extend_instance_ttl(env);
         Ok(())
     }
@@ -705,6 +749,15 @@ impl IssuerRegistryContract {
                 .instance()
                 .set(&DataKey::ReactivationCooldown, &0_u64);
         }
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::AssuranceDowngradeCooldown)
+        {
+            env.storage()
+                .instance()
+                .set(&DataKey::AssuranceDowngradeCooldown, &0_u32);
+        }
         env.storage()
             .instance()
             .set(&DataKey::ActiveIssuerCount, &active_issuer_count);
@@ -728,6 +781,36 @@ impl IssuerRegistryContract {
         Self::require_auth(&admin);
 
         let nominated_at = env.ledger().sequence();
+        if new_admin == admin {
+            return Err(ContractError::InvalidInput);
+        }
+        if let Some(pending_admin) = env.storage().instance().get::<_, Address>(&DataKey::PendingAdmin) {
+            if pending_admin == new_admin {
+                return Err(ContractError::AlreadyExists);
+            }
+            let previous_nomination: u32 = env
+                .storage()
+                .instance()
+                .get(&DataKey::PendingAdminNominatedAt)
+                .ok_or(ContractError::InvalidState)?;
+            let replacement_at = previous_nomination
+                .checked_add(ADMIN_NOMINATION_COOLDOWN_LEDGERS)
+                .ok_or(ContractError::InvalidTimingConfig)?;
+            if nominated_at < replacement_at {
+                return Err(ContractError::InvalidState);
+            }
+        } else if let Some(accepted_at) = env
+            .storage()
+            .instance()
+            .get::<_, u32>(&DataKey::LastAdminAcceptedAt)
+        {
+            let next_nomination_at = accepted_at
+                .checked_add(ADMIN_NOMINATION_COOLDOWN_LEDGERS)
+                .ok_or(ContractError::InvalidTimingConfig)?;
+            if nominated_at < next_nomination_at {
+                return Err(ContractError::InvalidState);
+            }
+        }
         let expires_at = nominated_at
             .checked_add(ADMIN_TRANSFER_EXPIRY_LEDGERS)
             .ok_or(ContractError::InvalidTimingConfig)?;
@@ -760,6 +843,9 @@ impl IssuerRegistryContract {
         env.storage()
             .instance()
             .set(&DataKey::Admin, &pending_admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::LastAdminAcceptedAt, &env.ledger().sequence());
         Self::clear_admin_nomination(&env);
 
         AdminTransferAccepted {
@@ -787,6 +873,17 @@ impl IssuerRegistryContract {
         }
         .publish(&env);
         Ok(())
+    }
+
+    pub fn cancel_nomination(env: Env) -> Result<(), ContractError> {
+        Self::cancel_admin_transfer(env)
+    }
+
+    pub fn get_nominee(env: Env) -> Result<Address, ContractError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(ContractError::NotFound)
     }
 
     pub fn get_admin_transfer_status(env: Env) -> AdminTransferStatus {
@@ -2128,10 +2225,55 @@ impl IssuerRegistryContract {
             .get(&DataKey::IssuerPolicy(issuer_id))
     }
 
+    /// Sets the minimum notice/cooldown in ledgers required before a
+    /// non-emergency issuer assurance downgrade may take effect.
+    ///
+    /// Existing pending downgrades retain their snapshotted cooldown and
+    /// effective ledger. Emergency suspension remains immediate regardless of
+    /// this policy.
+    pub fn set_assurance_downgrade_cooldown(
+        env: Env,
+        cooldown_ledgers: u32,
+    ) -> Result<(), ContractError> {
+        Self::ensure_not_decommissioned(&env).map_err(|_| ContractError::InvalidState)?;
+        let admin = Self::get_admin(env.clone()).map_err(|_| ContractError::NotInitialized)?;
+        Self::require_auth(&admin);
+        if cooldown_ledgers > MAX_ASSURANCE_DOWNGRADE_COOLDOWN_LEDGERS {
+            return Err(ContractError::InvalidTimingConfig);
+        }
+        let previous_cooldown_ledgers = env
+            .storage()
+            .instance()
+            .get(&DataKey::AssuranceDowngradeCooldown)
+            .unwrap_or(0_u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::AssuranceDowngradeCooldown, &cooldown_ledgers);
+        Self::extend_instance_ttl(env.clone());
+        AssuranceDowngradeCooldownChanged {
+            previous_cooldown_ledgers,
+            new_cooldown_ledgers: cooldown_ledgers,
+            changed_by: admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Returns the governed notice/cooldown in ledgers for non-emergency
+    /// issuer assurance downgrades (0 when not configured).
+    pub fn get_assurance_downgrade_cooldown(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::AssuranceDowngradeCooldown)
+            .unwrap_or(0_u32)
+    }
+
     /// Commits a compact public assurance tier for an issuer.
     ///
     /// The current ledger is the exact effective boundary. All validation and
-    /// checked sequence arithmetic complete before storage is changed.
+    /// checked sequence arithmetic complete before storage is changed. When a
+    /// nonzero downgrade cooldown is configured, non-emergency downgrades must
+    /// be scheduled via `schedule_issuer_assurance_downgrade` instead.
     pub fn set_issuer_assurance_level(
         env: Env,
         issuer_id: BytesN<32>,
@@ -2194,17 +2336,17 @@ impl IssuerRegistryContract {
         Self::extend_issuer_key_ttl(env.clone(), &current_key);
         Self::extend_issuer_key_ttl(env.clone(), &history_key);
         Self::extend_issuer_key_ttl(env.clone(), &sequence_key);
-        let epoch = Self::bump_epoch(&env);
+        let epoch = Self::bump_epoch(env);
         IssuerAssuranceLevelChanged {
-            issuer_id_hash: issuer_id,
+            issuer_id_hash: issuer_id.clone(),
             commitment_version,
             assurance_level,
             effective_ledger: commitment.effective_ledger,
             sequence,
-            changed_by: admin,
+            changed_by,
             epoch,
         }
-        .publish(&env);
+        .publish(env);
         Ok(commitment)
     }
 
